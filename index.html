@@ -1,0 +1,807 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sand — 2D top-down</title>
+<style>
+  :root { color-scheme: dark; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; background: #16110c; }
+  canvas { display: block; }
+  #ui {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 10;
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 9px 16px;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #e8dcc8; background: rgba(20,16,12,.72);
+    backdrop-filter: blur(10px); border-bottom: 1px solid rgba(232,220,200,.14);
+    user-select: none;
+  }
+  #ui .brand { font-size: 14px; letter-spacing: .5px; color: #f0d9a8; white-space: nowrap; }
+  #ui .group { display: flex; align-items: center; gap: 6px; }
+  #ui label { opacity: .7; white-space: nowrap; }
+  #ui input[type=range] { width: 84px; accent-color: #d9a441; }
+  #ui .sep { width: 1px; height: 22px; background: rgba(232,220,200,.18); }
+  #ui button {
+    font: inherit; font-size: 12px; color: #e8dcc8; cursor: pointer;
+    background: rgba(232,220,200,.08); border: 1px solid rgba(232,220,200,.2);
+    border-radius: 6px; padding: 5px 10px; white-space: nowrap;
+  }
+  #ui button.active { background: #d9a441; color: #1a1410; border-color: #d9a441; }
+  #meterWrap { width: 56px; height: 4px; border-radius: 2px; background: rgba(232,220,200,.1); overflow: hidden; }
+  #meter { height: 100%; width: 0%; background: linear-gradient(90deg,#d9a441,#f0d9a8); transition: width .08s; }
+  #ui .hint { margin-left: auto; opacity: .5; font-size: 11px; white-space: nowrap; }
+  #ui .hint b { color: #f0d9a8; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <span class="brand">SAND · 2D</span>
+  <div class="group">
+    <button id="mCarve" class="active">✍ Write</button>
+    <button id="mPush">⛰ Pile</button>
+  </div>
+  <div class="group"><label>Brush</label><input id="size" type="range" min="0.3" max="3" step="0.1" value="0.9"></div>
+  <div class="group"><label>Depth</label><input id="depth" type="range" min="0.05" max="0.6" step="0.01" value="0.3"></div>
+  <button id="reset">Reset</button>
+  <span class="sep"></span>
+  <div class="group">
+    <button id="aSound">🔊 Sound</button>
+    <button id="aTone">♪ Tone</button>
+    <button id="aFile">🎵 Music</button>
+    <button id="aMic">🎤 Mic</button>
+  </div>
+  <div class="group"><label>Freq</label><input id="freq" type="range" min="80" max="800" step="1" value="240"></div>
+  <div class="group"><label>Power</label><input id="sens" type="range" min="0.3" max="3" step="0.1" value="1.2"></div>
+  <div id="meterWrap"><div id="meter"></div></div>
+  <input id="fileIn" type="file" accept="audio/*" style="display:none">
+  <span class="hint">drag to draw · <b>waves</b> wash the shore</span>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ================= scene =================
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x16110c);
+
+// ---- top-down orthographic camera (2D sand view) ----
+const SIZE = 20, SEG = 256, COUNT = SEG + 1, N = COUNT * COUNT;
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 200);
+camera.position.set(0, 60, 0.001);   // straight overhead (tiny z avoids gimbal)
+camera.up.set(0, 0, -1);
+camera.lookAt(0, 0, 0);
+let viewTilt = 0;                    // 0 = top-down, 1 = oblique (scroll drives it)
+const RADIUS = 60, TILT_MAX = THREE.MathUtils.degToRad(60);
+function fitCamera() {
+  const eff = SIZE;                          // constant frame — tilt only, no zoom
+  const a = innerWidth / innerHeight;
+  let w, h;
+  if (a >= 1) { w = eff; h = eff / a; } else { h = eff; w = eff * a; }
+  camera.left = -w / 2; camera.right = w / 2;
+  camera.top = h / 2; camera.bottom = -h / 2;
+  camera.updateProjectionMatrix();
+}
+fitCamera();
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableRotate = false;         // locked flat → 2D feel
+controls.enableDamping = true;
+controls.dampingFactor = 0.1;
+controls.screenSpacePanning = true;
+controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+controls.minZoom = 0.6; controls.maxZoom = 6;
+controls.enableZoom = false;              // wheel drives the tilt instead
+
+// scroll → tilt the camera to an oblique angle, revealing the slab's thickness (mass)
+renderer.domElement.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  viewTilt = THREE.MathUtils.clamp(viewTilt + Math.sign(e.deltaY) * 0.04, 0, 1);
+}, { passive: false });
+
+// place the camera on an arc around the target for the current tilt
+function applyView() {
+  const t = controls.target, a = viewTilt * TILT_MAX;
+  // arc on the +z side, up-vector fixed → tilt without ever flipping orientation
+  camera.position.set(t.x, t.y + RADIUS * Math.cos(a), t.z + RADIUS * Math.sin(a) + 0.001);
+  camera.up.set(0, 0, -1);
+  camera.lookAt(t);
+  fitCamera();
+}
+
+// ---- lights: raking sun so carved grooves read as shadow ----
+const sun = new THREE.DirectionalLight(0xfff0d8, 2.0);
+sun.position.set(-8, 9, 5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { near: 1, far: 40, left: -12, right: 12, top: 12, bottom: -12 });
+sun.shadow.bias = -0.0008;
+scene.add(sun);
+scene.add(new THREE.HemisphereLight(0xfff2dc, 0x6b5238, 0.6));
+
+// ================= height grid =================
+const height = new Float32Array(N);
+const base = new Float32Array(N);
+
+// beach geography: the seabed sits below sea level at the top (-z) and rises to
+// dry sand toward the bottom, so the sea has a real floor — no sand islands.
+const SEA_Y = 0.12, BEACH_SLOPE = 0.05, SHORE_Z = -2.0;
+function duneNoise(x, z) {
+  return (Math.sin(x * 0.35) * Math.cos(z * 0.28) * 0.32
+        + Math.sin(x * 0.9 + z * 0.5) * 0.1) * 0.35;   // gentle ripples, nothing pokes through
+}
+for (let iz = 0; iz < COUNT; iz++)
+  for (let ix = 0; ix < COUNT; ix++) {
+    const x = ix / SEG * SIZE - SIZE / 2, z = iz / SEG * SIZE - SIZE / 2;
+    const i = iz * COUNT + ix;
+    base[i] = height[i] = SEA_Y + BEACH_SLOPE * (z - SHORE_Z) + duneNoise(x, z);
+  }
+
+function sampleH(x, z) {
+  const gx = Math.min(Math.max((x + SIZE / 2) / SIZE * SEG, 0), SEG - 0.001);
+  const gz = Math.min(Math.max((z + SIZE / 2) / SIZE * SEG, 0), SEG - 0.001);
+  const x0 = gx | 0, z0 = gz | 0, fx = gx - x0, fz = gz - z0;
+  const i = z0 * COUNT + x0;
+  return (height[i] * (1 - fx) + height[i + 1] * fx) * (1 - fz)
+       + (height[i + COUNT] * (1 - fx) + height[i + COUNT + 1] * fx) * fz;
+}
+
+// height exposed to the water shader so waves can flood holes
+const hTex = new THREE.DataTexture(height, COUNT, COUNT, THREE.RedFormat, THREE.FloatType);
+hTex.minFilter = hTex.magFilter = THREE.LinearFilter;
+hTex.needsUpdate = true;
+
+let dirtyTimer = 2;
+let settling = false;
+
+// terrain edit; returns volume moved
+function editH(wx, wz, r, amt, floor) {
+  const half = SIZE / 2;
+  const gx = ((wx + half) / SIZE) * SEG, gz = ((wz + half) / SIZE) * SEG;
+  const gr = (r / SIZE) * SEG;
+  const x0 = Math.max(1, Math.floor(gx - gr)), x1 = Math.min(SEG - 1, Math.ceil(gx + gr));
+  const z0 = Math.max(1, Math.floor(gz - gr)), z1 = Math.min(SEG - 1, Math.ceil(gz + gr));
+  let moved = 0;
+  for (let iz = z0; iz <= z1; iz++)
+    for (let ix = x0; ix <= x1; ix++) {
+      const d = Math.hypot(ix - gx, iz - gz) / gr;
+      if (d > 1) continue;
+      const fall = Math.cos(d * Math.PI * 0.5) ** 2;
+      const i = iz * COUNT + ix;
+      let t = amt * fall;
+      if (t < 0 && floor !== undefined && height[i] + t < base[i] + floor)
+        t = Math.min(0, base[i] + floor - height[i]);
+      height[i] += t;
+      moved += Math.abs(t);
+    }
+  dirtyTimer = Math.max(dirtyTimer, 40);
+  return moved * (SIZE / SEG) * (SIZE / SEG);
+}
+
+// ================= sand mesh =================
+const MSEG = 200;                    // higher res: crisper writing from top-down
+const meshGeo = new THREE.PlaneGeometry(SIZE, SIZE, MSEG, MSEG);
+meshGeo.rotateX(-Math.PI / 2);
+const mPos = meshGeo.attributes.position;
+const meshMap = new Int32Array(mPos.count);
+for (let v = 0; v < mPos.count; v++) {
+  const ix = Math.round((mPos.getX(v) + SIZE / 2) / SIZE * SEG);
+  const iz = Math.round((mPos.getZ(v) + SIZE / 2) / SIZE * SEG);
+  meshMap[v] = iz * COUNT + ix;
+}
+// ---- sand slab: side walls + floor give the sheet real thickness (mass) ----
+// Top edges follow the live surface; bottom sits at -THICK. Revealed when the
+// camera tilts on scroll.
+const THICK = 3.0, H = SIZE / 2;
+const skirtSeg = MSEG;
+const skirtPos = new Float32Array((4 * skirtSeg * 6 + 6) * 3);
+const skirtGeo = new THREE.BufferGeometry();
+skirtGeo.setAttribute('position', new THREE.BufferAttribute(skirtPos, 3));
+const skirt = new THREE.Mesh(skirtGeo, new THREE.MeshStandardMaterial({
+  color: 0x8a6f47, roughness: 1, side: THREE.DoubleSide,   // darker damp-sand cross-section
+}));
+skirt.castShadow = true; skirt.receiveShadow = true;
+scene.add(skirt);
+
+function edgePt(edge, t) {           // t in [0,1] along the varying axis
+  const s = -H + t * SIZE;
+  if (edge === 0) return [s, -H];    // north (vary x)
+  if (edge === 1) return [s,  H];    // south
+  if (edge === 2) return [-H, s];    // west  (vary z)
+  return [H, s];                     // east
+}
+function buildSkirt() {
+  let o = 0;
+  const put = (x, y, z) => { skirtPos[o++] = x; skirtPos[o++] = y; skirtPos[o++] = z; };
+  for (let edge = 0; edge < 4; edge++)
+    for (let k = 0; k < skirtSeg; k++) {
+      const [ax, az] = edgePt(edge, k / skirtSeg);
+      const [bx, bz] = edgePt(edge, (k + 1) / skirtSeg);
+      const ay = sampleH(ax, az) - 0.015, by = sampleH(bx, bz) - 0.015;
+      put(ax, ay, az); put(ax, -THICK, az); put(bx, by, bz);        // wall quad
+      put(bx, by, bz); put(ax, -THICK, az); put(bx, -THICK, bz);
+    }
+  put(-H, -THICK, -H); put(H, -THICK, -H); put(-H, -THICK, H);      // floor
+  put(-H, -THICK, H);  put(H, -THICK, -H); put(H, -THICK, H);
+  skirtGeo.attributes.position.needsUpdate = true;
+  skirtGeo.computeVertexNormals();
+}
+
+function updateMesh() {
+  for (let v = 0; v < mPos.count; v++) mPos.setY(v, height[meshMap[v]] - 0.015);
+  mPos.needsUpdate = true;
+  meshGeo.computeVertexNormals();
+  buildSkirt();
+  hTex.needsUpdate = true;             // let the water see fresh sand heights
+}
+updateMesh();
+
+// ---- pre-carve the name into the sand (first view) ----
+function carveStroke(x0, z0, x1, z1) {
+  const r = 0.28, depth = 0.3;
+  const dist = Math.hypot(x1 - x0, z1 - z0);
+  const steps = Math.max(1, Math.ceil(dist / (r * 0.3)));
+  for (let s = 0; s <= steps; s++) {
+    const t = s / steps;
+    editH(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t, r, -depth, -1.2);
+  }
+}
+const GLYPHS = {
+  A: [[[0, 0], [0.5, 1], [1, 0]], [[0.22, 0.42], [0.78, 0.42]]],
+  R: [[[0, 0], [0, 1], [0.72, 1], [0.78, 0.74], [0.6, 0.56], [0, 0.56]], [[0.4, 0.56], [0.9, 0]]],
+  T: [[[0, 1], [1, 1]], [[0.5, 1], [0.5, 0]]],
+};
+function carveText(word, cx, cz, w, h, gap) {
+  const total = word.length * w + (word.length - 1) * gap;
+  let x0 = cx - total / 2;
+  for (const ch of word) {
+    const g = GLYPHS[ch];
+    if (g) for (const poly of g)
+      for (let i = 0; i < poly.length - 1; i++) {
+        const a = poly[i], b = poly[i + 1];
+        carveStroke(x0 + a[0] * w, cz + (0.5 - a[1]) * h, x0 + b[0] * w, cz + (0.5 - b[1]) * h);
+      }
+    x0 += w + gap;
+  }
+}
+carveText('ARTA', 0, 1.2, 1.9, 3.0, 0.6);   // centred, safely below the waves
+updateMesh();
+
+const sandTex = new THREE.TextureLoader().load('assets/sand-texture.png');
+sandTex.wrapS = sandTex.wrapT = THREE.RepeatWrapping;
+sandTex.colorSpace = THREE.SRGBColorSpace;
+sandTex.repeat.set(6, 6);
+sandTex.anisotropy = 8;
+const baseMesh = new THREE.Mesh(meshGeo, new THREE.MeshStandardMaterial({ map: sandTex, color: 0xf2e4c8, roughness: 1 }));
+baseMesh.receiveShadow = true; baseMesh.castShadow = true;
+scene.add(baseMesh);
+
+// ================= water: shallow-water height-field simulation =================
+// Real fluid on its own grid. Water depth `wd` flows between cells by gravity
+// (virtual-pipe model): it pools in holes, sloshes, and recedes. The sand height
+// is the terrain floor; the water-surface mesh floats at (terrain + depth).
+const WSEG = 192, WC = WSEG + 1, WN = WC * WC, WDX = SIZE / WSEG;
+const wd = new Float32Array(WN);                  // water depth
+const wb = new Float32Array(WN);                  // terrain floor (from the sand grid)
+const fL = new Float32Array(WN), fR = new Float32Array(WN);
+const fT = new Float32Array(WN), fB = new Float32Array(WN);
+
+function refreshWaterFloor() {
+  for (let iz = 0; iz < WC; iz++)
+    for (let ix = 0; ix < WC; ix++) {
+      const x = ix / WSEG * SIZE - SIZE / 2, z = iz / WSEG * SIZE - SIZE / 2;
+      wb[iz * WC + ix] = sampleH(x, z);
+    }
+}
+refreshWaterFloor();
+
+const waterNormals = new THREE.TextureLoader().load('assets/waternormals.jpg');
+waterNormals.wrapS = waterNormals.wrapT = THREE.RepeatWrapping;
+
+// --- solver (virtual pipes) ---
+const G = 9.8, PIPE = WDX, INFILTRATE = 0.22, FLOW_DAMP = 0.985;
+const Y_SEA = SEA_Y;                   // sea surface height (matches the beach geography)
+const WATER_CUT = 2.8;                // safety line past ARTA; the beach slope is what really stops the water
+function waterStep(dt) {
+  dt = Math.min(dt, 0.02);
+  // 1) accelerate outward fluxes by surface-height difference (clamp ≥ 0)
+  for (let iz = 1; iz < WSEG; iz++) {
+    const row = iz * WC;
+    for (let ix = 1; ix < WSEG; ix++) {
+      const i = row + ix;
+      const h = wb[i] + wd[i];
+      fR[i] = Math.max(0, fR[i] * FLOW_DAMP + dt * G * PIPE * (h - (wb[i + 1]  + wd[i + 1])));
+      fL[i] = Math.max(0, fL[i] * FLOW_DAMP + dt * G * PIPE * (h - (wb[i - 1]  + wd[i - 1])));
+      fT[i] = Math.max(0, fT[i] * FLOW_DAMP + dt * G * PIPE * (h - (wb[i + WC] + wd[i + WC])));
+      fB[i] = Math.max(0, fB[i] * FLOW_DAMP + dt * G * PIPE * (h - (wb[i - WC] + wd[i - WC])));
+      // 2) never drain more than the cell holds
+      const out = (fL[i] + fR[i] + fT[i] + fB[i]) * dt;
+      const avail = wd[i] * WDX * WDX;
+      if (out > avail && out > 1e-9) {
+        const k = avail / out;
+        fL[i] *= k; fR[i] *= k; fT[i] *= k; fB[i] *= k;
+      }
+    }
+  }
+  // 3) integrate depth from net flux; absorb thin films (caps reach + recede)
+  for (let iz = 1; iz < WSEG; iz++) {
+    const row = iz * WC;
+    const zc = iz / WSEG * SIZE - SIZE / 2;
+    for (let ix = 1; ix < WSEG; ix++) {
+      const i = row + ix;
+      const inflow  = fR[i - 1] + fL[i + 1] + fT[i - WC] + fB[i + WC];
+      const outflow = fL[i] + fR[i] + fT[i] + fB[i];
+      wd[i] += dt * (inflow - outflow) / (WDX * WDX);
+      // thin films on flat sand soak away fast (limits reach + lets the sheet
+      // recede); water trapped in a dug hole lingers like a real tide pool
+      const inf = wb[i] < -0.12 ? INFILTRATE * 0.04 : INFILTRATE;
+      wd[i] = Math.max(0, wd[i] - inf * dt);
+      if (zc > WATER_CUT) wd[i] = 0;               // never flood the middle
+
+    }
+  }
+}
+
+// waves: a real sea body whose shoreline eases in and down the beach, then back.
+// Cells seaward of the shoreline get filled up to sea level; the solver then makes
+// the leading swash flow, finger, fill holes and drain — never past WATER_CUT.
+function waterSource(now) {
+  const pulse = 0.5 - 0.5 * Math.cos(now * 2 * Math.PI / WASH_PERIOD); // 0..1
+  const zShore = -6.0 + 3.5 * pulse;               // -6 (out) .. -2.5 (washed in)
+  for (let iz = 0; iz < WC; iz++) {
+    const z = iz / WSEG * SIZE - SIZE / 2;
+    if (z >= zShore) continue;
+    const row = iz * WC;
+    for (let ix = 0; ix < WC; ix++) {
+      const i = row + ix;
+      const target = Y_SEA - wb[i];                // fill up to a flat sea surface
+      if (target > wd[i]) wd[i] = target;
+    }
+  }
+}
+
+// --- water-surface mesh (floats at terrain + depth) ---
+const waterGeo = new THREE.PlaneGeometry(SIZE, SIZE, WSEG, WSEG);
+waterGeo.rotateX(-Math.PI / 2);
+const wPos = waterGeo.attributes.position;
+const wDepthArr = new Float32Array(wPos.count);
+waterGeo.setAttribute('aDepth', new THREE.BufferAttribute(wDepthArr, 1));
+const wMap = new Int32Array(wPos.count);
+for (let v = 0; v < wPos.count; v++) {
+  const ix = Math.round((wPos.getX(v) + SIZE / 2) / SIZE * WSEG);
+  const iz = Math.round((wPos.getZ(v) + SIZE / 2) / SIZE * WSEG);
+  wMap[v] = iz * WC + ix;
+}
+function updateWaterMesh() {
+  for (let v = 0; v < wPos.count; v++) {
+    const i = wMap[v];
+    wPos.setY(v, wb[i] + wd[i] + 0.01);
+    wDepthArr[v] = wd[i];
+  }
+  wPos.needsUpdate = true;
+  waterGeo.attributes.aDepth.needsUpdate = true;
+}
+
+const waterUni = { uTime: { value: 0 }, uNormal: { value: waterNormals } };
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: waterUni,
+  transparent: true, depthWrite: false,
+  vertexShader: /* glsl */`
+    attribute float aDepth;
+    varying float vDepth;
+    varying vec3 vW;
+    void main() {
+      vDepth = aDepth;
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vW = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }`,
+  fragmentShader: /* glsl */`
+    precision highp float;
+    uniform float uTime;
+    uniform sampler2D uNormal;
+    varying float vDepth;
+    varying vec3 vW;
+    void main() {
+      if (vDepth < 0.0015) discard;                 // dry sand
+      // ripples from the real water-normal texture (two scrolling layers)
+      vec3 n1 = texture2D(uNormal, vW.xz * 0.16 + vec2(uTime * 0.02,  uTime * 0.05)).rgb * 2.0 - 1.0;
+      vec3 n2 = texture2D(uNormal, vW.xz * 0.10 - vec2(uTime * 0.02, -uTime * 0.03)).rgb * 2.0 - 1.0;
+      vec3 N = normalize(vec3(n1.x + n2.x, 5.0, n1.y + n2.y));
+      vec3 L = normalize(vec3(-0.3, 0.8, 0.4));
+      float spec = pow(max(reflect(-L, N).y, 0.0), 26.0);
+
+      float deepF = smoothstep(0.02, 0.35, vDepth);
+      vec3 wetc = vec3(0.20, 0.17, 0.12);           // shallow film: wet sand
+      vec3 teal = vec3(0.05, 0.24, 0.33);           // deep water
+      vec3 col = mix(wetc, teal, deepF) + spec * vec3(0.9, 0.95, 0.95);
+
+      // foam where the sheet is very thin (leading edge / receding film)
+      float foam = smoothstep(0.055, 0.0, vDepth) * smoothstep(0.008, 0.03, vDepth);
+      col = mix(col, vec3(0.95, 0.97, 0.96), foam * 0.8);
+
+      // soft shoreline: fade alpha to 0 across the thinnest depths so the grid
+      // edge isn't a hard stair-step
+      float edgeFade = smoothstep(0.0015, 0.03, vDepth);
+      float alpha = clamp(mix(0.28, 0.82, deepF) + spec * 0.4, 0.0, 1.0);
+      alpha = max(alpha, foam * 0.85) * edgeFade;
+      gl_FragColor = vec4(col, alpha);
+    }`,
+});
+const water = new THREE.Mesh(waterGeo, waterMat);
+water.renderOrder = 2;
+scene.add(water);
+
+// ================= kicked-up spray =================
+const SPRAY = 2600;
+const sPos = new Float32Array(SPRAY * 3).fill(-999);
+const sVel = new Float32Array(SPRAY * 3);
+let sprayHead = 0;
+const sprayGeo = new THREE.BufferGeometry();
+sprayGeo.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+const spray = new THREE.Points(sprayGeo, new THREE.PointsMaterial({
+  color: 0xecd9b0, size: 0.05, sizeAttenuation: true, depthWrite: false,
+}));
+spray.frustumCulled = false;
+scene.add(spray);
+
+function kickSpray(wx, wz, n, r, vy = 2.2) {
+  for (let k = 0; k < n; k++) {
+    const i = sprayHead; sprayHead = (sprayHead + 1) % SPRAY;
+    const a = Math.random() * Math.PI * 2, rr = Math.random() * r * 0.7;
+    sPos[i * 3]     = wx + Math.cos(a) * rr;
+    sPos[i * 3 + 1] = sampleH(wx, wz) + 0.12;
+    sPos[i * 3 + 2] = wz + Math.sin(a) * rr;
+    sVel[i * 3]     = Math.cos(a) * (0.6 + Math.random());
+    sVel[i * 3 + 1] = vy * (0.7 + Math.random() * 0.6);
+    sVel[i * 3 + 2] = Math.sin(a) * (0.6 + Math.random());
+  }
+}
+function updateSpray(dt) {
+  let any = false;
+  for (let i = 0; i < SPRAY; i++) {
+    const y = sPos[i * 3 + 1];
+    if (y < -100) continue;
+    any = true;
+    sVel[i * 3 + 1] -= 7.5 * dt;
+    sPos[i * 3]     += sVel[i * 3] * dt;
+    sPos[i * 3 + 1] += sVel[i * 3 + 1] * dt;
+    sPos[i * 3 + 2] += sVel[i * 3 + 2] * dt;
+    if (sVel[i * 3 + 1] < 0 && sPos[i * 3 + 1] < sampleH(sPos[i * 3], sPos[i * 3 + 2]))
+      sPos[i * 3 + 1] = -999;
+  }
+  if (any) sprayGeo.attributes.position.needsUpdate = true;
+}
+
+// ================= sand physics =================
+// angle-of-repose avalanching: steep slopes shed sand until they rest at ~33°.
+const TALUS = 0.05, SLUMP_RATE = 0.22;
+function slump() {
+  let moved = 0;
+  for (let iz = 1; iz < SEG; iz++) {
+    const row = iz * COUNT;
+    for (let ix = 1; ix < SEG; ix++) {
+      const i = row + ix, h = height[i];
+      const nb = [i - 1, i + 1, i - COUNT, i + COUNT];
+      for (let k = 0; k < 4; k++) {
+        const j = nb[k], d = h - height[j];
+        if (d > TALUS) {
+          const t = (d - TALUS) * 0.5 * SLUMP_RATE;
+          height[i] -= t; height[j] += t;
+          moved += t;
+        }
+      }
+    }
+  }
+  return moved;
+}
+
+// Chladni vibration field — from top-down this reads as the classic plate figure
+let modeM = 3, modeN = 2;
+const V = new Float32Array(N);
+function rebuildV() {
+  for (let iz = 0; iz < COUNT; iz++) {
+    const v = iz / SEG;
+    for (let ix = 0; ix < COUNT; ix++) {
+      const u = ix / SEG;
+      V[iz * COUNT + ix] = Math.abs(0.5 * (
+        Math.sin(Math.PI * modeM * u) * Math.sin(Math.PI * modeN * v) +
+        Math.sin(Math.PI * modeN * u) * Math.sin(Math.PI * modeM * v)));
+    }
+  }
+}
+rebuildV();
+
+function migrate(amp) {
+  const k = 0.45 * amp;
+  for (let iz = 1; iz < SEG; iz++) {
+    const row = iz * COUNT;
+    for (let ix = 1; ix < SEG; ix++) {
+      const i = row + ix;
+      if (height[i] < base[i] - 0.45) continue;
+      const vc = V[i];
+      let jm = i, vm = vc;
+      if (V[i - 1] < vm) { vm = V[i - 1]; jm = i - 1; }
+      if (V[i + 1] < vm) { vm = V[i + 1]; jm = i + 1; }
+      if (V[i - COUNT] < vm) { vm = V[i - COUNT]; jm = i - COUNT; }
+      if (V[i + COUNT] < vm) { vm = V[i + COUNT]; jm = i + COUNT; }
+      if (jm !== i) {
+        const t = k * (vc - vm);
+        height[i] -= t; height[jm] += t;
+      }
+    }
+  }
+}
+
+// ================= drawing =================
+const raycaster = new THREE.Raycaster();
+const ptr = new THREE.Vector2();
+let drawing = false, mode = 'carve', lastHit = null;
+const ui = Object.fromEntries(['size','depth','freq','sens'].map(id => [id, document.getElementById(id)]));
+
+function stamp(wx, wz, sprayOK) {
+  const r = parseFloat(ui.size.value);
+  let amt = parseFloat(ui.depth.value) * 0.5 * (mode === 'carve' ? -1 : 1);
+  if (mode === 'push') amt *= 1.6;
+  editH(wx, wz, r, amt, mode === 'carve' ? -1.2 : undefined);
+  if (mode === 'carve') editH(wx, wz, r * 1.6, -amt * 0.18, undefined); // rim
+  if (sprayOK) kickSpray(wx, wz, 10, r, 1.4);
+}
+
+function pick(e) {
+  ptr.x = (e.clientX / innerWidth) * 2 - 1;
+  ptr.y = -(e.clientY / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(ptr, camera);
+  const hit = raycaster.intersectObject(baseMesh, false)[0];
+  return hit ? hit.point : null;
+}
+
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  const p = pick(e);
+  if (!p) return;
+  drawing = true; lastHit = p.clone();
+  stamp(p.x, p.z, true);
+});
+addEventListener('pointermove', (e) => {
+  if (!drawing) return;
+  const p = pick(e);
+  if (!p) return;
+  const r = parseFloat(ui.size.value);
+  const dist = p.distanceTo(lastHit);
+  brushBoost(dist);                     // scratch sound follows the stroke speed
+  const steps = Math.min(60, Math.ceil(dist / (r * 0.3)));
+  for (let s = 1; s <= steps; s++) {
+    const t = s / steps;
+    stamp(lastHit.x + (p.x - lastHit.x) * t, lastHit.z + (p.z - lastHit.z) * t, s === steps);
+  }
+  lastHit.copy(p);
+});
+addEventListener('pointerup', () => { drawing = false; lastHit = null; brushDecay(); });
+
+// ================= audio =================
+let actx = null, analyser = null, freqData = null;
+let osc = null, oscGain = null, musicSrc = null, micStream = null, micSrc = null;
+let audioMode = 'off';
+let amp = 0, domFreq = 240, lastModeSwitch = 0;
+
+const MODES = [[1,2],[1,3],[2,3],[1,4],[3,4],[2,5],[3,5],[4,5],[3,7],[5,6],[4,7],[5,8]];
+function pickModes(f) {
+  const t = Math.min(Math.max(Math.log(f / 80) / Math.log(1200 / 80), 0), 0.999);
+  return MODES[(t * MODES.length) | 0];
+}
+
+function ensureCtx() {
+  if (!actx) {
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    analyser = actx.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0.72;
+    freqData = new Uint8Array(analyser.frequencyBinCount);
+  }
+  actx.resume();
+}
+function stopAudio() {
+  try { osc?.stop(); } catch {} osc = null; oscGain = null;
+  try { musicSrc?.stop(); } catch {} musicSrc = null;
+  micStream?.getTracks().forEach(t => t.stop()); micStream = null; micSrc = null;
+  audioMode = 'off';
+  for (const b of [bTone, bFile, bMic]) b.classList.remove('active');
+}
+
+const bTone = document.getElementById('aTone');
+const bFile = document.getElementById('aFile');
+const bMic  = document.getElementById('aMic');
+const fileIn = document.getElementById('fileIn');
+const meter = document.getElementById('meter');
+
+bTone.onclick = () => {
+  if (audioMode === 'tone') return stopAudio();
+  stopAudio(); ensureCtx();
+  osc = actx.createOscillator();
+  osc.type = 'sine';
+  osc.frequency.value = parseFloat(ui.freq.value);
+  oscGain = actx.createGain(); oscGain.gain.value = 0.1;
+  osc.connect(oscGain); oscGain.connect(analyser); // analyser only — silent
+  osc.start();
+  audioMode = 'tone'; bTone.classList.add('active');
+};
+ui.freq.oninput = () => { if (osc) osc.frequency.value = parseFloat(ui.freq.value); };
+
+bFile.onclick = () => { if (audioMode === 'file') return stopAudio(); fileIn.click(); };
+fileIn.onchange = async () => {
+  const f = fileIn.files[0];
+  if (!f) return;
+  stopAudio(); ensureCtx();
+  const buf = await actx.decodeAudioData(await f.arrayBuffer());
+  musicSrc = actx.createBufferSource();
+  musicSrc.buffer = buf; musicSrc.loop = true;
+  musicSrc.connect(analyser); musicSrc.connect(actx.destination);
+  musicSrc.start();
+  audioMode = 'file'; bFile.classList.add('active');
+};
+
+bMic.onclick = async () => {
+  if (audioMode === 'mic') return stopAudio();
+  stopAudio(); ensureCtx();
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    micSrc = actx.createMediaStreamSource(micStream);
+    micSrc.connect(analyser);
+    audioMode = 'mic'; bMic.classList.add('active');
+  } catch (err) { console.warn('mic denied', err); }
+};
+
+function updateAudio(now) {
+  let target = 0;
+  if (audioMode !== 'off' && analyser) {
+    analyser.getByteFrequencyData(freqData);
+    let sum = 0;
+    for (let i = 2; i < 100; i++) sum += freqData[i];
+    target = (sum / (98 * 255)) * parseFloat(ui.sens.value) * 2.2;
+    if (audioMode === 'tone') {
+      domFreq = parseFloat(ui.freq.value);
+      target = Math.max(target, 0.7 * parseFloat(ui.sens.value) / 1.2);
+    } else {
+      let mi = 2, mv = 0;
+      for (let i = 2; i < 180; i++) if (freqData[i] > mv) { mv = freqData[i]; mi = i; }
+      if (mv > 60) domFreq = mi * actx.sampleRate / analyser.fftSize;
+    }
+  }
+  target = Math.min(target, 1.4);
+  amp += (target - amp) * (target > amp ? 0.25 : 0.06);
+  meter.style.width = `${Math.min(amp / 1.4, 1) * 100}%`;
+
+  const [m, n] = pickModes(domFreq);
+  if ((m !== modeM || n !== modeN) && now - lastModeSwitch > 0.5) {
+    modeM = m; modeN = n;
+    rebuildV();
+    lastModeSwitch = now;
+  }
+}
+
+// ================= ui =================
+const bCarve = document.getElementById('mCarve');
+const bPush = document.getElementById('mPush');
+bCarve.onclick = () => { mode = 'carve'; bCarve.classList.add('active'); bPush.classList.remove('active'); };
+bPush.onclick = () => { mode = 'push'; bPush.classList.add('active'); bCarve.classList.remove('active'); };
+document.getElementById('reset').onclick = () => { height.set(base); dirtyTimer = 2; };
+
+// ================= loop =================
+addEventListener('resize', () => {
+  fitCamera();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ================= ambient sound (procedural — no files) =================
+// Surf: filtered noise whose loudness rises as the wave washes in.
+// Brush: filtered noise that hisses while you drag a stroke in the sand.
+let sndOn = false, sMaster = null, surfGain = null, brushGain = null, brushFilter = null;
+function noiseBuffer() {
+  const b = actx.createBuffer(1, actx.sampleRate * 2, actx.sampleRate);
+  const d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  return b;
+}
+function startAmbient() {
+  ensureCtx();
+  sMaster = actx.createGain(); sMaster.gain.value = 0.9; sMaster.connect(actx.destination);
+
+  // --- surf: broadband hiss + low rumble ---
+  const ns = actx.createBufferSource(); ns.buffer = noiseBuffer(); ns.loop = true;
+  const bp = actx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 850; bp.Q.value = 0.5;
+  const lp = actx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 380;
+  surfGain = actx.createGain(); surfGain.gain.value = 0.04;
+  ns.connect(bp); bp.connect(surfGain);
+  ns.connect(lp); lp.connect(surfGain);
+  surfGain.connect(sMaster); ns.start();
+
+  // --- brush: crisp granular hiss, gated by drawing ---
+  const nb = actx.createBufferSource(); nb.buffer = noiseBuffer(); nb.loop = true;
+  brushFilter = actx.createBiquadFilter(); brushFilter.type = 'bandpass'; brushFilter.frequency.value = 2600; brushFilter.Q.value = 0.7;
+  brushGain = actx.createGain(); brushGain.gain.value = 0;
+  nb.connect(brushFilter); brushFilter.connect(brushGain); brushGain.connect(sMaster); nb.start();
+
+  sndOn = true;
+}
+function brushBoost(speed) {
+  if (!sndOn || !brushGain) return;
+  brushGain.gain.setTargetAtTime(Math.min(0.14, 0.03 + speed * 0.06), actx.currentTime, 0.02);
+  brushFilter.frequency.setValueAtTime(1800 + Math.random() * 1800, actx.currentTime);
+}
+function brushDecay() { if (sndOn && brushGain) brushGain.gain.setTargetAtTime(0, actx.currentTime, 0.06); }
+function updateSurf(now) {
+  if (!sndOn || !surfGain) return;
+  const pulse = 0.5 - 0.5 * Math.cos(now * 2 * Math.PI / WASH_PERIOD);
+  surfGain.gain.setTargetAtTime(0.04 + 0.2 * pulse, actx.currentTime, 0.3);
+}
+const bSound = document.getElementById('aSound');
+bSound.onclick = () => {
+  if (!sndOn) {
+    if (!sMaster) startAmbient();                 // build nodes once
+    else { sndOn = true; actx.resume(); sMaster.gain.setTargetAtTime(0.9, actx.currentTime, 0.1); }
+    bSound.classList.add('active');
+  } else {
+    sndOn = false;
+    sMaster.gain.setTargetAtTime(0, actx.currentTime, 0.1);
+    bSound.classList.remove('active');
+  }
+};
+
+const WASH_PERIOD = 7.5;                 // seconds per in-and-out wave cycle
+const clock = new THREE.Clock();
+window.__dbg = () => {
+  let tot = 0, mx = 0;
+  for (let i = 0; i < WN; i++) { tot += wd[i]; if (wd[i] > mx) mx = wd[i]; }
+  return { t: +clock.elapsedTime.toFixed(2), waterVol: +tot.toFixed(1), maxDepth: +mx.toFixed(3) };
+};
+(function tick() {
+  requestAnimationFrame(tick);
+  const now = clock.elapsedTime;
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  updateAudio(now);
+  updateSurf(now);
+  if (!drawing) brushDecay();
+
+  // --- water simulation ---
+  waterUni.uTime.value = now;
+  waterSource(now);
+  waterStep(dt * 0.5); waterStep(dt * 0.5);   // two substeps for stability
+  updateWaterMesh();
+
+  if (amp > 0.03) { migrate(amp); dirtyTimer = Math.max(dirtyTimer, 2); }
+  if (dirtyTimer > 0 || settling) {
+    const moved = slump();
+    settling = moved > 0.02;
+    updateMesh();
+    refreshWaterFloor();       // the fluid sees freshly dug sand
+    if (dirtyTimer > 0) dirtyTimer--;
+  }
+  updateSpray(dt);
+
+  controls.update();
+  applyView();                 // reposition camera for the current tilt (after any pan)
+  renderer.render(scene, camera);
+})();
+</script>
+</body>
+</html>

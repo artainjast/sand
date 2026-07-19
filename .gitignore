@@ -1,0 +1,8 @@
+.DS_Store
+.omc/
+.claude/
+# unused heavy model assets (not referenced by the app)
+assets/excavator_cat.glb
+assets/tractor-shovel.glb
+assets/Textures/
+sand-demo.html
